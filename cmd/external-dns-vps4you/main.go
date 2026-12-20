@@ -1,0 +1,91 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"log/slog"
+	"net/http"
+	"os"
+	"os/signal"
+	"sync/atomic"
+	"syscall"
+	"time"
+
+	"github.com/vps4you/external-dns-vps4you/internal/config"
+	"github.com/vps4you/external-dns-vps4you/internal/provider"
+	"github.com/vps4you/external-dns-vps4you/internal/vps4you"
+	"github.com/vps4you/external-dns-vps4you/internal/webhook"
+)
+
+func main() {
+	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
+
+	cfg, err := config.LoadFromEnv()
+	if err != nil {
+		logger.Error("invalid configuration", "error", err)
+		os.Exit(1)
+	}
+
+	client, err := vps4you.NewClient(cfg)
+	if err != nil {
+		logger.Error("failed to initialize VPS4You API client", "error", err)
+		os.Exit(1)
+	}
+
+	prov := provider.New(client, cfg, logger)
+	wh := webhook.NewServer(prov, logger)
+
+	var draining atomic.Bool
+	webhookSrv := &http.Server{
+		Addr:              cfg.WebhookAddr,
+		Handler:           wh.Handler(),
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       15 * time.Second,
+		WriteTimeout:      60 * time.Second,
+		IdleTimeout:       60 * time.Second,
+	}
+	healthzSrv := &http.Server{
+		Addr:              cfg.HealthzAddr,
+		Handler:           webhook.NewHealthzHandler(&draining),
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       5 * time.Second,
+		WriteTimeout:      5 * time.Second,
+		IdleTimeout:       30 * time.Second,
+	}
+
+	errCh := make(chan error, 2)
+	go func() {
+		logger.Info("starting webhook listener", "addr", cfg.WebhookAddr, "dry_run", cfg.DryRun)
+		if err := webhookSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			errCh <- err
+		}
+	}()
+	go func() {
+		logger.Info("starting healthz listener", "addr", cfg.HealthzAddr)
+		if err := healthzSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			errCh <- err
+		}
+	}()
+
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+
+	select {
+	case sig := <-sigCh:
+		logger.Info("shutdown signal received", "signal", sig.String())
+	case err := <-errCh:
+		logger.Error("HTTP server error", "error", err)
+	}
+
+	draining.Store(true)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	if err := webhookSrv.Shutdown(ctx); err != nil {
+		logger.Error("webhook shutdown error", "error", err)
+	}
+	if err := healthzSrv.Shutdown(ctx); err != nil {
+		logger.Error("healthz shutdown error", "error", err)
+	}
+	logger.Info("shutdown complete")
+}

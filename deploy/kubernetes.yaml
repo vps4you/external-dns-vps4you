@@ -1,0 +1,114 @@
+# Create this Secret out-of-band (do NOT commit a real API token to Git):
+#   kubectl -n external-dns create secret generic vps4you-dns-credentials \
+#     --from-literal=api-token='v4y_live_...'
+apiVersion: v1
+kind: Secret
+metadata:
+  name: vps4you-dns-credentials
+  namespace: external-dns
+type: Opaque
+stringData:
+  # Create a scoped token in VPS4You UAC using the `dns_acme` preset
+  # (dns:read, dns:write, domain:read, allow_destructive: false).
+  api-token: "REPLACE_WITH_V4Y_LIVE_TOKEN"
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: external-dns
+  namespace: external-dns
+  labels:
+    app.kubernetes.io/name: external-dns
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: external-dns
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: external-dns
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: external-dns
+          image: registry.k8s.io/external-dns/external-dns:v0.16.1
+          args:
+            - --source=service
+            - --source=ingress
+            - --provider=webhook
+            - --webhook-provider-url=http://127.0.0.1:8888
+            - --policy=sync
+            - --registry=txt
+            - --txt-owner-id=k8s-cluster-1
+          resources:
+            requests:
+              cpu: 25m
+              memory: 64Mi
+            limits:
+              cpu: 200m
+              memory: 128Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+        - name: vps4you-webhook
+          image: ghcr.io/vps4you/external-dns-vps4you:latest
+          env:
+            - name: VPS4YOU_API_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: vps4you-dns-credentials
+                  key: api-token
+            - name: VPS4YOU_API_URL
+              value: "https://vps4you.hu/api/v2"
+            - name: WEBHOOK_ADDR
+              value: "127.0.0.1:8888"
+            # kubelet sends httpGet probes to the Pod IP, so healthz binds :8080
+            # while the mutating webhook listener stays strictly loopback-only.
+            - name: HEALTHZ_ADDR
+              value: "0.0.0.0:8080"
+            - name: DOMAIN_FILTER
+              value: "example.hu"
+            - name: DRY_RUN
+              value: "false"
+          ports:
+            - name: webhook
+              containerPort: 8888
+              protocol: TCP
+            - name: healthz
+              containerPort: 8080
+              protocol: TCP
+          resources:
+            requests:
+              cpu: 10m
+              memory: 32Mi
+            limits:
+              cpu: 100m
+              memory: 64Mi
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: healthz
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: healthz
+            initialDelaySeconds: 3
+            periodSeconds: 5
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]

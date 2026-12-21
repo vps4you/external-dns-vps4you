@@ -15,6 +15,7 @@ type fakeAPI struct {
 	mu      sync.Mutex
 	domains []vps4you.Domain
 	records map[int64][]vps4you.DNSRecord
+	listErr map[int64]error
 	nextID  int64
 	creates int
 	updates int
@@ -55,6 +56,11 @@ func (f *fakeAPI) ListDomains(context.Context) ([]vps4you.Domain, error) {
 func (f *fakeAPI) ListDNSRecords(_ context.Context, domainID int64) ([]vps4you.DNSRecord, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.listErr != nil {
+		if err, ok := f.listErr[domainID]; ok {
+			return nil, err
+		}
+	}
 	return append([]vps4you.DNSRecord(nil), f.records[domainID]...), nil
 }
 
@@ -279,5 +285,93 @@ func TestApplyChangesMultiTargetUpdateAndIDNAndValidation(t *testing.T) {
 	}
 	if api.creates != prevCreates {
 		t.Fatal("unexpected mutation on invalid A record")
+	}
+}
+
+func TestRecordsSubdomainFilterAndExcludeSubdomain(t *testing.T) {
+	api := newFakeAPI()
+	api.records[1] = append(api.records[1],
+		vps4you.DNSRecord{ID: 30, Name: "app.k8s.example.hu", Type: "A", TTL: 300, Data: "198.51.100.30"},
+		vps4you.DNSRecord{ID: 31, Name: "k8s.example.hu", Type: "A", TTL: 300, Data: "198.51.100.31"},
+		vps4you.DNSRecord{ID: 32, Name: "secret.k8s.example.hu", Type: "A", TTL: 300, Data: "198.51.100.32"},
+		vps4you.DNSRecord{ID: 33, Name: "nested.secret.k8s.example.hu", Type: "A", TTL: 300, Data: "198.51.100.33"},
+	)
+	p := New(api, &config.Config{
+		DomainFilter:   []string{"k8s.example.hu"},
+		ExcludeDomains: []string{"secret.k8s.example.hu"},
+		DefaultTTL:     300,
+	}, discardLogger())
+
+	eps, err := p.Records(context.Background())
+	if err != nil {
+		t.Fatalf("Records: %v", err)
+	}
+	if len(eps) != 2 {
+		t.Fatalf("expected 2 endpoints (k8s.example.hu, app.k8s.example.hu), got %d: %+v", len(eps), eps)
+	}
+	got := map[string]bool{}
+	for _, ep := range eps {
+		got[ep.DNSName] = true
+	}
+	if !got["k8s.example.hu"] || !got["app.k8s.example.hu"] {
+		t.Fatalf("unexpected endpoints: %+v", eps)
+	}
+}
+
+func TestFormatAndNormalizeTargets(t *testing.T) {
+	prio := 20
+	cases := []struct {
+		recType string
+		data    string
+		prio    *int
+		want    string
+	}{
+		{"CNAME", "Target.Example.HU.", nil, "target.example.hu"},
+		{"ALIAS", "Apex.Example.HU.", nil, "apex.example.hu"},
+		{"PTR", "Host.Example.HU.", nil, "host.example.hu"},
+		{"DNAME", "Other.Example.HU.", nil, "other.example.hu"},
+		{"MX", "Mail.Example.HU.", &prio, "20 mail.example.hu"},
+		{"MX", "Mail.Example.HU.", nil, "0 mail.example.hu"},
+		{"SRV", "10 5 443 SVC.Example.HU.", nil, "10 5 443 svc.example.hu"},
+		{"SRV", "5 443 SVC.Example.HU.", &prio, "20 5 443 svc.example.hu"},
+		{"TXT", `"Hello World"`, nil, "Hello World"},
+	}
+	for _, tc := range cases {
+		got := formatTarget(tc.recType, tc.data, tc.prio)
+		if got != tc.want {
+			t.Errorf("formatTarget(%s, %q, %v) = %q, want %q", tc.recType, tc.data, tc.prio, got, tc.want)
+		}
+	}
+	if got := normalizeTarget("MX", "Mail.Example.HU."); got != "10 mail.example.hu" {
+		t.Errorf("normalizeTarget(MX, 1-field) = %q, want %q", got, "10 mail.example.hu")
+	}
+	if got := normalizeTarget("MX", ""); got != "" {
+		t.Errorf("normalizeTarget(MX, empty) = %q, want empty", got)
+	}
+}
+
+func TestRecordsSkipsMissingDNSZone404(t *testing.T) {
+	api := newFakeAPI()
+	api.domains = append(api.domains, vps4you.Domain{ID: 9, Domain: "nozone.hu", StatusCode: 3})
+	api.listErr = map[int64]error{
+		9: &vps4you.APIError{StatusCode: 404, Code: "dns_zone_not_found", Message: "DNS zone not found"},
+	}
+	p := New(api, &config.Config{
+		DomainFilter: []string{"example.hu", "nozone.hu"},
+		DefaultTTL:   300,
+	}, discardLogger())
+
+	eps, err := p.Records(context.Background())
+	if err != nil {
+		t.Fatalf("expected dns_zone_not_found to be skipped, got error: %v", err)
+	}
+	if len(eps) != 3 {
+		t.Fatalf("expected 3 endpoints from example.hu, got %d", len(eps))
+	}
+
+	// Other 404 error codes must still fail.
+	api.listErr[9] = &vps4you.APIError{StatusCode: 404, Code: "other_not_found", Message: "boom"}
+	if _, err := p.Records(context.Background()); err == nil {
+		t.Fatal("expected non-dns_zone_not_found 404 to return error")
 	}
 }

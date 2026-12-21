@@ -104,6 +104,27 @@ func (p *Provider) isDomainAllowed(domain string) bool {
 	return false
 }
 
+func (p *Provider) zoneMayContainAllowedRecords(zoneDomain string) bool {
+	z := normalizeDNSName(zoneDomain)
+	if z == "" {
+		return false
+	}
+	for _, ex := range p.exclude {
+		if z == ex || strings.HasSuffix(z, "."+ex) {
+			return false
+		}
+	}
+	if len(p.filters) == 0 {
+		return true
+	}
+	for _, flt := range p.filters {
+		if z == flt || strings.HasSuffix(z, "."+flt) || strings.HasSuffix(flt, "."+z) {
+			return true
+		}
+	}
+	return false
+}
+
 func (p *Provider) activeAllowedZones(ctx context.Context) ([]vps4you.Domain, error) {
 	domains, err := p.api.ListDomains(ctx)
 	if err != nil {
@@ -115,7 +136,7 @@ func (p *Provider) activeAllowedZones(ctx context.Context) ([]vps4you.Domain, er
 			continue
 		}
 		norm := normalizeDNSName(d.Domain)
-		if !p.isDomainAllowed(norm) {
+		if !p.zoneMayContainAllowedRecords(norm) {
 			continue
 		}
 		d.Domain = norm
@@ -157,6 +178,11 @@ func (p *Provider) Records(ctx context.Context) ([]*Endpoint, error) {
 	for _, zone := range zones {
 		records, err := p.api.ListDNSRecords(ctx, zone.ID)
 		if err != nil {
+			var apiErr *vps4you.APIError
+			if errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusNotFound && apiErr.Code == "dns_zone_not_found" {
+				p.logger.Warn("skipping zone with missing DNS zone", "zone", zone.Domain, "domain_id", zone.ID, "error", apiErr.Message)
+				continue
+			}
 			return nil, fmt.Errorf("list records for zone %s: %w", zone.Domain, err)
 		}
 		for _, rec := range records {
@@ -165,6 +191,9 @@ func (p *Provider) Records(ctx context.Context) ([]*Endpoint, error) {
 				continue
 			}
 			fqdn := resolveRecordFQDN(rec.Name, zone.Domain)
+			if !p.isDomainAllowed(fqdn) {
+				continue
+			}
 			target := formatTarget(recType, rec.Data, rec.Prio)
 			if fqdn == "" || target == "" {
 				continue
@@ -764,16 +793,16 @@ func formatTarget(recType, data string, prio *int) string {
 		if prio != nil {
 			p = *prio
 		}
-		return fmt.Sprintf("%d %s", p, strings.TrimRight(d, "."))
+		return normalizeTarget(recType, fmt.Sprintf("%d %s", p, d))
 	case "SRV":
 		if prio != nil && len(strings.Fields(d)) == 3 {
-			return fmt.Sprintf("%d %s", *prio, d)
+			return normalizeTarget(recType, fmt.Sprintf("%d %s", *prio, d))
 		}
-		return d
+		return normalizeTarget(recType, d)
 	case "TXT":
 		return unquoteTXT(d)
 	default:
-		return d
+		return normalizeTarget(recType, d)
 	}
 }
 
@@ -806,6 +835,9 @@ func normalizeTarget(recType, raw string) string {
 		fields := strings.Fields(t)
 		if len(fields) == 2 {
 			return fields[0] + " " + strings.ToLower(strings.TrimRight(fields[1], "."))
+		}
+		if len(fields) == 1 {
+			return "10 " + strings.ToLower(strings.TrimRight(fields[0], "."))
 		}
 		return strings.ToLower(strings.TrimRight(t, "."))
 	case "SRV":

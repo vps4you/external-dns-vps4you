@@ -4,9 +4,11 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -17,19 +19,40 @@ import (
 	"github.com/vps4you/external-dns-vps4you/internal/webhook"
 )
 
+func isLoopbackAddr(addr string) bool {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return false
+	}
+	host = strings.ToLower(strings.TrimSpace(host))
+	if host == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
 func main() {
+	os.Exit(run())
+}
+
+func run() int {
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
 
 	cfg, err := config.LoadFromEnv()
 	if err != nil {
 		logger.Error("invalid configuration", "error", err)
-		os.Exit(1)
+		return 1
+	}
+
+	if !isLoopbackAddr(cfg.WebhookAddr) {
+		logger.Warn("WEBHOOK_ADDR is not bound to a loopback address; the webhook listener is unauthenticated and should stay loopback-only", "addr", cfg.WebhookAddr)
 	}
 
 	client, err := vps4you.NewClient(cfg)
 	if err != nil {
 		logger.Error("failed to initialize VPS4You API client", "error", err)
-		os.Exit(1)
+		return 1
 	}
 
 	prov := provider.New(client, cfg, logger)
@@ -69,12 +92,15 @@ func main() {
 
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+	defer signal.Stop(sigCh)
 
+	exitCode := 0
 	select {
 	case sig := <-sigCh:
 		logger.Info("shutdown signal received", "signal", sig.String())
 	case err := <-errCh:
 		logger.Error("HTTP server error", "error", err)
+		exitCode = 1
 	}
 
 	draining.Store(true)
@@ -83,9 +109,12 @@ func main() {
 
 	if err := webhookSrv.Shutdown(ctx); err != nil {
 		logger.Error("webhook shutdown error", "error", err)
+		exitCode = 1
 	}
 	if err := healthzSrv.Shutdown(ctx); err != nil {
 		logger.Error("healthz shutdown error", "error", err)
+		exitCode = 1
 	}
 	logger.Info("shutdown complete")
+	return exitCode
 }

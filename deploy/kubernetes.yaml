@@ -1,16 +1,44 @@
-# Create this Secret out-of-band (do NOT commit a real API token to Git):
+# Create the Secret out-of-band before applying this manifest (do NOT commit a real API token to Git).
+# Create a scoped token in VPS4You UAC using the `dns_acme` preset
+# (dns:read, dns:write, domain:read, allow_destructive: false):
 #   kubectl -n external-dns create secret generic vps4you-dns-credentials \
 #     --from-literal=api-token='v4y_live_...'
 apiVersion: v1
-kind: Secret
+kind: ServiceAccount
 metadata:
-  name: vps4you-dns-credentials
+  name: external-dns
   namespace: external-dns
-type: Opaque
-stringData:
-  # Create a scoped token in VPS4You UAC using the `dns_acme` preset
-  # (dns:read, dns:write, domain:read, allow_destructive: false).
-  api-token: "REPLACE_WITH_V4Y_LIVE_TOKEN"
+  labels:
+    app.kubernetes.io/name: external-dns
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: external-dns
+  labels:
+    app.kubernetes.io/name: external-dns
+rules:
+  - apiGroups: [""]
+    resources: ["services", "endpoints", "pods", "nodes"]
+    verbs: ["get", "watch", "list"]
+  - apiGroups: ["networking.k8s.io"]
+    resources: ["ingresses"]
+    verbs: ["get", "watch", "list"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: external-dns-viewer
+  labels:
+    app.kubernetes.io/name: external-dns
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: external-dns
+subjects:
+  - kind: ServiceAccount
+    name: external-dns
+    namespace: external-dns
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -31,6 +59,7 @@ spec:
       labels:
         app.kubernetes.io/name: external-dns
     spec:
+      serviceAccountName: external-dns
       securityContext:
         runAsNonRoot: true
         runAsUser: 65532
@@ -62,7 +91,7 @@ spec:
             capabilities:
               drop: ["ALL"]
         - name: vps4you-webhook
-          image: ghcr.io/vps4you/external-dns-vps4you:latest
+          image: ghcr.io/vps4you/external-dns-vps4you:v0.1.0
           env:
             - name: VPS4YOU_API_TOKEN
               valueFrom:
